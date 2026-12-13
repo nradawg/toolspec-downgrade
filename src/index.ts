@@ -29,6 +29,20 @@ export {
   type ViolationAttribution,
 } from './downgrade.js';
 
+export {
+  detectToolShape,
+  downgradeProviderTool,
+  downgradeProviderTools,
+  type PassedThroughTool,
+  type ProviderDowngradeBatch,
+  type ProviderDowngradeResult,
+  readProviderTool,
+  type ReadTool,
+  type ToolShape,
+  unwrapToolList,
+  writeProviderTool,
+} from './adapters.js';
+
 export { createDialect, type Dialect, DialectError, type DialectInit, DIALECTS } from './dialect.js';
 
 export {
