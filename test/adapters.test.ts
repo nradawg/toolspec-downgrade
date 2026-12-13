@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
+import { runCli } from '../src/cli.js';
 import {
   accepts,
+  createDialect,
   detectToolShape,
   DIALECTS,
   DowngradeError,
   downgradeProviderTool,
   downgradeProviderTools,
   downgradeTool,
+  formatLossReport,
   readProviderTool,
   type SchemaObject,
   unwrapToolList,
@@ -188,5 +191,83 @@ describe('whole tool lists', () => {
     if (verdict !== undefined && !verdict.ok) {
       expect(verdict.violations[0]?.attribution).toBe('unenforced-by-degraded');
     }
+  });
+});
+
+describe('strict is a claim about the schema, so it does not outlive the schema', () => {
+  const strictChat = { type: 'function', function: { name: 'search_orders', parameters: { ...schema, required: ['mode', 'limit'] }, strict: true } };
+  const strictFlat = { type: 'function', name: 'search_orders', parameters: { ...schema, required: ['mode', 'limit'] }, strict: true };
+
+  it.each([
+    ['openai-chat', strictChat],
+    ['openai-responses', strictFlat],
+  ] as const)('turns strict off for %s when the rewrite dropped what strict mode requires, and reports it', (shape, tool) => {
+    const result = downgradeProviderTool(tool, { dialect: DIALECTS['structure-only'] });
+    const holder = (shape === 'openai-chat' ? result.providerTool['function'] : result.providerTool) as SchemaObject;
+    expect(holder['strict']).toBe(false);
+    const loss = result.losses.find((item) => item.keyword === 'strict');
+    expect(loss?.direction).toBe('widening');
+    expect(loss?.instancePath).toBe('');
+    expect(loss?.reason).toContain('structure-only');
+    expect(loss?.residualEnforced).toBe(true);
+    expect(loss?.witness.kind).toBe('unavailable');
+    expect(result.safe).toBe(false);
+    expect(formatLossReport(result)).toContain('[widening] strict at (the argument object)');
+    // The source definition still says what its author wrote.
+    expect(((shape === 'openai-chat' ? tool.function : tool) as SchemaObject)['strict']).toBe(true);
+  });
+
+  it('keeps strict when the degraded schema still meets the requirements', () => {
+    const kept = downgradeProviderTool(strictChat, { dialect: DIALECTS['no-combinators'] });
+    expect((kept.providerTool['function'] as SchemaObject)['strict']).toBe(true);
+    expect(kept.losses).toEqual([]);
+
+    // minimum and maximum go, but required and additionalProperties survive: still strict.
+    const closed = createDialect('closed-objects', { keywords: ['type', 'properties', 'required', 'additionalProperties', 'enum', 'items', 'description'] });
+    const partial = downgradeProviderTool(strictFlat, { dialect: closed });
+    expect(partial.providerTool['strict']).toBe(true);
+    expect(partial.losses.map((item) => item.keyword).sort()).toEqual(['maximum', 'minimum']);
+  });
+
+  it('catches a nested object that lost its closure', () => {
+    const nested = {
+      type: 'function',
+      name: 'file_report',
+      strict: true,
+      parameters: {
+        type: 'object',
+        properties: {
+          rows: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false } },
+        },
+        required: ['rows'],
+        additionalProperties: false,
+      },
+    };
+    expect(downgradeProviderTool(nested, { dialect: DIALECTS['no-combinators'] }).providerTool['strict']).toBe(true);
+    const result = downgradeProviderTool(nested, { dialect: DIALECTS['openapi-subset'] });
+    expect(result.providerTool['strict']).toBe(false);
+    expect(result.losses.filter((item) => item.keyword === 'strict')).toHaveLength(1);
+  });
+
+  it('leaves strict alone when it was never true, or was already unmet before the rewrite', () => {
+    const options = { dialect: DIALECTS['structure-only'] };
+    const off = downgradeProviderTool({ ...strictFlat, strict: false }, options);
+    expect(off.providerTool['strict']).toBe(false);
+    expect(off.losses.some((item) => item.keyword === 'strict')).toBe(false);
+    expect(downgradeProviderTool(anthropic, options).losses.some((item) => item.keyword === 'strict')).toBe(false);
+    // `limit` is optional here, so this definition did not meet strict mode as written.
+    const alreadyUnmet = downgradeProviderTool(openaiResponses, options);
+    expect(alreadyUnmet.providerTool['strict']).toBe(true);
+    expect(alreadyUnmet.losses.some((item) => item.keyword === 'strict')).toBe(false);
+  });
+
+  it('carries the cleared flag and its loss through the batch and the command line', () => {
+    const batch = downgradeProviderTools([strictChat], { dialect: DIALECTS['structure-only'] });
+    expect(((batch.tools[0] as SchemaObject)['function'] as SchemaObject)['strict']).toBe(false);
+    const outcome = runCli(['--dialect', 'structure-only', 't.json'], { read: () => JSON.stringify([strictFlat]) });
+    const payload = JSON.parse(outcome.stdout);
+    expect(payload.tools[0].strict).toBe(false);
+    expect(payload.report[0].losses.some((item: { keyword: string }) => item.keyword === 'strict')).toBe(true);
+    expect(outcome.exitCode).toBe(1);
   });
 });

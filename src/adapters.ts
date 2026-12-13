@@ -9,13 +9,15 @@
  * putting the degraded one back where it came from.
  *
  * Two rules keep that work honest. A definition is rewritten in place and every field
- * this module does not understand survives untouched, because `cache_control`,
- * `strict`, and MCP `annotations` are somebody's decision and not this module's to
- * drop. And a definition with no client-side schema (a provider-hosted tool such as
+ * this module does not understand survives untouched, because `cache_control` and
+ * MCP `annotations` are somebody's decision and not this module's to drop. The one
+ * exception is OpenAI's `strict`, which is a claim about the schema and is turned off,
+ * with a reported loss, when the rewrite removes what the claim rests on. And a definition with no client-side schema (a provider-hosted tool such as
  * web search) is passed through and reported as such, never guessed at.
  */
 
 import {
+  type ConstraintLoss,
   DowngradeError,
   type DowngradeOptions,
   type DowngradeResult,
@@ -140,11 +142,79 @@ export function writeProviderTool(spec: ToolSpec, shape: ToolShape, source?: unk
   }
 }
 
+/**
+ * Whether a schema still has the two properties OpenAI's strict mode is built on:
+ * every object is closed, and every declared property is required. Those are what
+ * let the provider promise that the arguments match the schema, so a schema without
+ * them cannot carry `strict: true`.
+ */
+function meetsStrictMode(node: unknown): boolean {
+  if (!isSchemaObject(node)) return true;
+  const type = node['type'];
+  const properties = node['properties'];
+  const isObject = type === 'object' || (Array.isArray(type) && type.includes('object')) || isSchemaObject(properties);
+  if (isObject) {
+    if (node['additionalProperties'] !== false) return false;
+    const required = Array.isArray(node['required']) ? (node['required'] as unknown[]) : [];
+    const declared = isSchemaObject(properties) ? Object.keys(properties) : [];
+    if (!declared.every((key) => required.includes(key))) return false;
+  }
+  const children: unknown[] = [node['items'], node['not']];
+  if (isSchemaObject(properties)) children.push(...Object.values(properties));
+  for (const keyword of ['anyOf', 'oneOf', 'allOf'] as const) {
+    if (Array.isArray(node[keyword])) children.push(...(node[keyword] as unknown[]));
+  }
+  return children.every(meetsStrictMode);
+}
+
+/**
+ * `strict: true` is the one field in a tool definition that is a claim about the
+ * schema beside it. Carrying it across a rewrite that removed `required` or
+ * `additionalProperties: false` leaves a definition asserting a guarantee its own
+ * schema no longer supports, so the flag is turned off and the change is reported as
+ * a loss like any other. It is set to false rather than deleted because a missing
+ * flag does not mean false on every endpoint.
+ */
+function strictLoss(shape: ToolShape, value: unknown, result: DowngradeResult, dialect: string): ConstraintLoss | null {
+  if (shape !== 'openai-chat' && shape !== 'openai-responses') return null;
+  const holder = shape === 'openai-chat' ? (value as SchemaObject)['function'] : value;
+  if (!isSchemaObject(holder) || holder['strict'] !== true) return null;
+  // A definition that did not meet strict mode as written is its author's to fix, not this rewrite's to hide.
+  if (!meetsStrictMode(result.original.parameters) || meetsStrictMode(result.tool.parameters)) return null;
+  return {
+    instancePath: '',
+    schemaPath: shape === 'openai-chat' ? '#/function/strict' : '#/strict',
+    keyword: 'strict',
+    direction: 'widening',
+    reason:
+      `the schema rewritten for the dialect ${JSON.stringify(dialect)} no longer closes every object and requires ` +
+      'every property, which is what strict mode needs, so "strict" was set to false in the degraded definition',
+    consequence:
+      'The provider no longer constrains decoding to the schema at all, so the model can emit arguments that break ' +
+      'even the constraints the degraded schema kept, and nothing upstream of the handler stops them.',
+    residualEnforced: true,
+    witness: {
+      kind: 'unavailable',
+      reason:
+        '"strict" is a flag on the tool definition, not a schema keyword, so no single argument object separates ' +
+        'the two schemas on its account. The required and additionalProperties losses in this report carry the witnesses.',
+    },
+  };
+}
+
 /** Downgrade one tool definition in whatever provider shape it is written in. */
 export function downgradeProviderTool(value: unknown, options: DowngradeOptions): ProviderDowngradeResult {
   const { shape, spec } = readProviderTool(value);
   const result = downgradeTool(spec, options);
-  return { ...result, shape, providerTool: writeProviderTool(result.tool, shape, value) };
+  const providerTool = writeProviderTool(result.tool, shape, value);
+  const loss = strictLoss(shape, value, result, options.dialect.name);
+  if (loss === null) return { ...result, shape, providerTool };
+  if (shape === 'openai-chat') {
+    providerTool['function'] = { ...(providerTool['function'] as SchemaObject), strict: false };
+  } else {
+    providerTool['strict'] = false;
+  }
+  return { ...result, losses: [...result.losses, loss], safe: false, shape, providerTool };
 }
 
 /**

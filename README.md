@@ -142,7 +142,15 @@ const residual = batch.results[0].residual;                         // same resu
 
 The input can be one definition, an array, a request body or `tools/list` result holding a `tools` array, or a `functionDeclarations` block.
 
-Two decisions are worth knowing about. **Every field the module does not own survives.** `cache_control`, `strict`, an MCP `title` and `annotations` are somebody's decision, and a rewriter that returns a fresh object quietly reverts them. **A provider-hosted tool is passed through and listed, not guessed at.** `{ type: 'web_search_20250305', name: 'web_search' }` has no argument schema on the client side, so there is no contract here to lose; it comes back untouched in `batch.tools`, in its original position, and is named in `batch.passedThrough`. An entry with neither a schema nor a hosted type tag is a typo, and is refused.
+Two decisions are worth knowing about. **Every field the module does not own survives.** `cache_control`, an MCP `title` and `annotations` are somebody's decision, and a rewriter that returns a fresh object quietly reverts them. **A provider-hosted tool is passed through and listed, not guessed at.** `{ type: 'web_search_20250305', name: 'web_search' }` has no argument schema on the client side, so there is no contract here to lose; it comes back untouched in `batch.tools`, in its original position, and is named in `batch.passedThrough`. An entry with neither a schema nor a hosted type tag is a typo, and is refused.
+
+The one field that does not survive unconditionally is OpenAI's `strict: true`, because it is a claim about the schema beside it. Strict mode rests on every object being closed and every property being required. When the definition met that as written and the rewrite removed `required` or `additionalProperties: false` anywhere in it, the degraded definition comes back with `strict: false` and the report gains a loss:
+
+```
+[widening] strict at (the argument object) (written at #/function/strict)
+```
+
+It is set to false rather than deleted because a missing flag is not the same as false on every endpoint (the Responses API defaults it to true, as far as its documentation says). A dialect that keeps both keywords keeps the flag, and a definition that did not meet strict mode before the rewrite is left exactly as its author wrote it.
 
 `readProviderTool` and `writeProviderTool` are the two halves on their own, which also makes them a shape converter: read an MCP listing, write Anthropic tools.
 
@@ -184,8 +192,6 @@ A refusal does not stop the run. One recursive `$ref` in a list of twenty would 
 
 **`pattern` cannot be inverted.** A string constrained by a regular expression can only be synthesised from the schema's own `default` or `examples`, so a schema with neither will produce unavailable witnesses at that node and, in some cases, for its whole tool.
 
-**Flags that depend on the schema are preserved, not re-derived.** An OpenAI tool marked `strict: true` keeps the flag after the rewrite, and strict mode has its own requirements (`additionalProperties: false`, every property listed in `required`). If the dialect you chose drops those keywords, the provider will reject the request. That is loud, and it means the dialect does not describe that endpoint.
-
 **Gemini's uppercase type names are not normalised.** A declaration written with `type: "OBJECT"` and `"STRING"` is refused as a non-object argument schema rather than silently lowercased. Write the declaration with JSON Schema type names.
 
 **Nothing here talks to a provider.** Dialects are descriptions you write and test against a real API. The three presets are reference points along a capability gradient, not claims about any vendor's current behaviour.
@@ -194,7 +200,7 @@ A refusal does not stop the run. One recursive `$ref` in a list of twenty would 
 
 ```bash
 npm install
-npm test   # 158 tests: witness self-checks, per-use-site attribution, vacuous drops,
+npm test   # 164 tests: witness self-checks, per-use-site attribution, vacuous drops,
            # every refusal path, residual blame, a naive rewriter the suite defeats,
            # provider shapes read and written back, and the command line's exit codes
 ```
