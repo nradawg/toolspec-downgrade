@@ -119,6 +119,59 @@ Those two failures are indistinguishable in a log that says "invalid arguments",
 
 Lost constraints are also restated in the surviving `description`, so the model at least reads them in prose. That is a mitigation, not enforcement: it changes nothing about what the degraded schema accepts, and the tests assert exactly that.
 
+## Tools in the shape you already have
+
+Nobody has a `ToolSpec` on disk. They have an Anthropic tools array, an OpenAI function tool, or whatever an MCP server answered to `tools/list`. The schema inside is the same JSON Schema in each, so `downgradeProviderTools` finds it, downgrades it, and puts the degraded copy back where it came from:
+
+```ts
+import { downgradeProviderTools, DIALECTS } from 'toolspec-downgrade';
+
+const batch = downgradeProviderTools(tools, { dialect: DIALECTS['openapi-subset'] });
+
+await client.messages.create({ ...request, tools: batch.tools });   // same shape it arrived in
+const residual = batch.results[0].residual;                         // same result as downgradeTool
+```
+
+| Shape | Recognised by |
+| --- | --- |
+| Anthropic | `{ name, input_schema }` |
+| OpenAI Chat Completions | `{ type: 'function', function: { name, parameters } }` |
+| OpenAI Responses | `{ type: 'function', name, parameters }` |
+| MCP tool listing | `{ name, inputSchema }` |
+| This module, and a Gemini function declaration written with lowercase JSON Schema types | `{ name, parameters }` |
+
+The input can be one definition, an array, a request body or `tools/list` result holding a `tools` array, or a `functionDeclarations` block.
+
+Two decisions are worth knowing about. **Every field the module does not own survives.** `cache_control`, `strict`, an MCP `title` and `annotations` are somebody's decision, and a rewriter that returns a fresh object quietly reverts them. **A provider-hosted tool is passed through and listed, not guessed at.** `{ type: 'web_search_20250305', name: 'web_search' }` has no argument schema on the client side, so there is no contract here to lose; it comes back untouched in `batch.tools`, in its original position, and is named in `batch.passedThrough`. An entry with neither a schema nor a hosted type tag is a typo, and is refused.
+
+`readProviderTool` and `writeProviderTool` are the two halves on their own, which also makes them a shape converter: read an MCP listing, write Anthropic tools.
+
+## In CI
+
+The question "did swapping the provider widen a contract" belongs in the pipeline, next to the tools file it is about:
+
+```bash
+npx toolspec-downgrade --dialect openapi-subset tools.json > tools.degraded.json
+```
+
+```
+1 tool(s) downgraded for "openapi-subset": 3 constraint(s) lost, 1 tool(s) widened, 1 passed through, 0 refused.
+```
+
+Standard output is JSON: `tools` is the degraded list in its original shape, ready to send, and `report` carries every loss with its checked witness. The summary goes to standard error so the redirect above stays clean. `--format text` prints the loss report instead, and `-` or no file reads standard input.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Nothing the policy objects to. |
+| 1 | A loss matched `--fail-on`: `widening` (the default), `any`, or `never`. |
+| 2 | Bad usage, or a tool was refused. |
+
+A refusal does not stop the run. One recursive `$ref` in a list of twenty would otherwise hide the report for the other nineteen, so refused tools are collected under `refused` with their code and message, and the exit code says so at the end.
+
+`--dialect` takes a preset name or a JSON file, `{ "name": "...", "keywords": [...], "maxEnumSize": 64, "maxDepth": 5 }`, which is how a dialect you tested against a real API gets checked in beside the tools it constrains. `--combinators`, `--enum-overflow`, and `--depth-overflow` are the same opt-ins as the library options.
+
+`examples/agent-loop.mjs` runs the residual validator inside a loop with a stub model, and shows the one decision the attribution exists for: retry a `shown-and-ignored` call, do not retry an `unenforced-by-degraded` one.
+
 ## Known limitations
 
 **The modelled keyword subset is small and closed.** `type`, `enum`, `const`, `required`, `properties`, `additionalProperties`, `items`, `minItems`, `maxItems`, `uniqueItems`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`, `pattern`, `format`, `oneOf`, `anyOf`, `allOf`, `not`, `dependentRequired`. Anything else, including `prefixItems`, `patternProperties`, `propertyNames`, `minProperties`, `if`/`then`/`else`, and `contains`, is refused rather than dropped. That is deliberate, and it means schemas using those keywords have to be rewritten before this module will touch them.
@@ -131,14 +184,19 @@ Lost constraints are also restated in the surviving `description`, so the model 
 
 **`pattern` cannot be inverted.** A string constrained by a regular expression can only be synthesised from the schema's own `default` or `examples`, so a schema with neither will produce unavailable witnesses at that node and, in some cases, for its whole tool.
 
+**Flags that depend on the schema are preserved, not re-derived.** An OpenAI tool marked `strict: true` keeps the flag after the rewrite, and strict mode has its own requirements (`additionalProperties: false`, every property listed in `required`). If the dialect you chose drops those keywords, the provider will reject the request. That is loud, and it means the dialect does not describe that endpoint.
+
+**Gemini's uppercase type names are not normalised.** A declaration written with `type: "OBJECT"` and `"STRING"` is refused as a non-object argument schema rather than silently lowercased. Write the declaration with JSON Schema type names.
+
 **Nothing here talks to a provider.** Dialects are descriptions you write and test against a real API. The three presets are reference points along a capability gradient, not claims about any vendor's current behaviour.
 
 ## Test
 
 ```bash
 npm install
-npm test   # 124 tests: witness self-checks, per-use-site attribution, vacuous drops,
-           # every refusal path, residual blame, and a naive rewriter the suite defeats
+npm test   # 158 tests: witness self-checks, per-use-site attribution, vacuous drops,
+           # every refusal path, residual blame, a naive rewriter the suite defeats,
+           # provider shapes read and written back, and the command line's exit codes
 ```
 
 ## License

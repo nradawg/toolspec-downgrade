@@ -1,0 +1,18 @@
+[
+  {
+    "name": "search_orders",
+    "description": "Find orders.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "mode": { "$ref": "#/$defs/Mode" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "tags": { "type": "array", "items": { "type": "string", "minLength": 2 }, "maxItems": 3 }
+      },
+      "required": ["mode", "limit"],
+      "additionalProperties": false,
+      "$defs": { "Mode": { "type": "string", "enum": ["fast", "thorough"] } }
+    }
+  },
+  { "type": "web_search_20250305", "name": "web_search" }
+]
